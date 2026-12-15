@@ -1,6 +1,6 @@
 # ML Hub
 
-Une plateforme locale d'apprentissage automatique, à la manière d'un « Hugging Face » privé : on importe un
+Une plateforme locale d'apprentissage automatique: on importe un
 fichier CSV ou Excel, on entraîne un modèle scikit-learn (classification ou régression) depuis une interface
 web, on garde chaque version avec sa fiche et ses mesures, puis on s'en sert pour prédire, depuis
 l'interface ou depuis un autre programme par l'API.
