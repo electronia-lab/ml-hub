@@ -1,0 +1,33 @@
+# Données et modèles de l'utilisateur (privés, et les modèles sont des pickles)
+/storage/
+
+# Sauvegarde jetable
+/_backup_avant_maj/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+
+# Front
+node_modules/
+dist/
+
+# Divers
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Réglages locaux (mot de passe PostgreSQL)
+.env
+
+# Réglages du NAS (mots de passe)
+.env.nas
+
+# Réglages du VPS (mots de passe, secret des jetons)
+.env.vps

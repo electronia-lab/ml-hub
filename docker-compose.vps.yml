@@ -1,0 +1,171 @@
+# ML Hub sur un VPS exposé sur Internet, en HTTPS (certificat Let's Encrypt obtenu et renouvelé par Caddy).
+# Déploiement : voir docs/deploiement-vps.md. En résumé, depuis le dossier du projet copié sur le VPS :
+#   cp .env.vps.example .env.vps   (puis le remplir : domaine, mots de passe, secret)
+#   docker compose -f docker-compose.vps.yml --env-file .env.vps up -d --build
+# Seul Caddy publie des ports (80 pour la redirection et le certificat, 443). Backend, base et nginx sont sur un
+# réseau interne sans accès à Internet : un modèle malveillant ne pourrait ni appeler l'extérieur ni être joint.
+name: ml-hub
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  proxy:
+    <<: *hardening
+    image: docker.io/library/caddy:2-alpine
+    container_name: ml-hub-proxy
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      MLHUB_DOMAIN: ${MLHUB_DOMAIN:?Mets MLHUB_DOMAIN=ton.domaine.fr dans .env.vps (voir docs/deploiement-vps.md)}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"      # HTTP/3
+    volumes:
+      - ./deploy/vps/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${MLHUB_VPS_DIR:-/srv/ml-hub}/caddy/data:/data        # certificats : à garder (limites de Let's Encrypt)
+      - ${MLHUB_VPS_DIR:-/srv/ml-hub}/caddy/config:/config
+      - ${MLHUB_VPS_DIR:-/srv/ml-hub}/logs/caddy:/var/log/caddy
+    networks:
+      edge: {}
+      internal:
+        ipv4_address: 172.30.57.10   # adresse fixe : nginx ne croit X-Forwarded-For que venant d'elle
+
+  db:
+    <<: *hardening
+    image: docker.io/library/postgres:17-alpine
+    container_name: ml-hub-db
+    environment:
+      POSTGRES_USER: mlhub
+      POSTGRES_DB: mlhub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Mets POSTGRES_PASSWORD=... dans .env.vps (voir docs/deploiement-vps.md)}
+      TZ: ${TZ:-Europe/Paris}
+    volumes:
+      - ${MLHUB_VPS_DIR:-/srv/ml-hub}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlhub -d mlhub"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks: [internal]
+
+  backend:
+    <<: *hardening
+    build: ./backend
+    image: ml-hub-backend:latest
+    container_name: ml-hub-backend
+    depends_on:
+      db:
+        condition: service_healthy
+    # compte sans privilèges (créé dans backend/Dockerfile) : chown -R 10001:10001 du dossier storage avant
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g
+    cap_drop: [ALL]
+    pids_limit: 512
+    mem_limit: ${MLHUB_MEM_LIMIT:-4g}
+    cpus: ${MLHUB_CPUS:-2}
+    environment:
+      HOME: /tmp
+      MLHUB_STORAGE: /data
+      DATABASE_URL: postgresql+psycopg://mlhub:${POSTGRES_PASSWORD}@db:5432/mlhub
+      TZ: ${TZ:-Europe/Paris}
+      # Mode public (backend/security.py) : refuse de démarrer sans authentification ni secret des jetons,
+      # ferme l'import de modèles pickle, masque /api/v1/docs, interdit les webhooks vers des adresses internes.
+      MLHUB_PUBLIC: "1"
+      MLHUB_AUTH: "1"
+      MLHUB_JWT_SECRET: ${MLHUB_JWT_SECRET:?Mets MLHUB_JWT_SECRET=... dans .env.vps (openssl rand -hex 32)}
+      MLHUB_JWT_HOURS: ${MLHUB_JWT_HOURS:-4}
+      MLHUB_ADMIN_USER: ${MLHUB_ADMIN_USER:-admin}
+      MLHUB_ADMIN_PASSWORD: ${MLHUB_ADMIN_PASSWORD:-}
+      MLHUB_ALLOW_IMPORT: ${MLHUB_ALLOW_IMPORT:-0}
+      MLHUB_DOCS: ${MLHUB_DOCS:-0}
+      MLHUB_MODEL_CACHE: ${MLHUB_MODEL_CACHE:-4}
+      MLHUB_MODEL_CACHE_MB: ${MLHUB_MODEL_CACHE_MB:-1024}
+      MLHUB_DATASET_CACHE_MB: ${MLHUB_DATASET_CACHE_MB:-256}
+      # garder <= NGINX_MAX_BODY (service web)
+      MLHUB_MAX_UPLOAD_MB: ${MLHUB_MAX_UPLOAD_MB:-100}
+      MLHUB_MAX_PREDICT_ROWS: ${MLHUB_MAX_PREDICT_ROWS:-100000}
+      MLHUB_MAX_QUEUED: ${MLHUB_MAX_QUEUED:-5}
+      MLHUB_DB_POOL: ${MLHUB_DB_POOL:-10}
+      MLHUB_SCHEDULER: ${MLHUB_SCHEDULER:-1}
+      MLHUB_DRIFT_ALERT: ${MLHUB_DRIFT_ALERT:-forte}
+      MLHUB_AUDIT_DAYS: ${MLHUB_AUDIT_DAYS:-365}
+      MLHUB_RATE_LIMIT: ${MLHUB_RATE_LIMIT:-600}
+      MLHUB_LOGIN_RATE_LIMIT: ${MLHUB_LOGIN_RATE_LIMIT:-10}
+      # 1 : études Optuna gardées dans la base (tables propres à Optuna), visibles dans optuna-dashboard
+      MLHUB_OPTUNA_STORE: ${MLHUB_OPTUNA_STORE:-0}
+      # Partie robotique (temps réel, docs/realtime.md) : 1 pour l'activer, 0 : ML Hub seul
+      MLHUB_ROBOTICS: ${MLHUB_ROBOTICS:-0}
+      # temps réel (docs/realtime.md) : broker MQTT du réseau local (vide : pont MQTT éteint)
+      # (réseau interne sans sortie : le broker doit être joignable depuis ce réseau)
+      MLHUB_MQTT_HOST: ${MLHUB_MQTT_HOST:-}
+      MLHUB_MQTT_PORT: ${MLHUB_MQTT_PORT:-1883}
+      MLHUB_MQTT_USERNAME: ${MLHUB_MQTT_USERNAME:-}
+      MLHUB_MQTT_PASSWORD: ${MLHUB_MQTT_PASSWORD:-}
+      MLHUB_MQTT_TLS: ${MLHUB_MQTT_TLS:-0}
+      MLHUB_MQTT_PREFIX: ${MLHUB_MQTT_PREFIX:-mlhub}
+      MLHUB_MQTT_CLIENT_ID: ${MLHUB_MQTT_CLIENT_ID:-}
+      MLHUB_MQTT_MODELS: ${MLHUB_MQTT_MODELS:-}
+      MLHUB_REALTIME_STORE: ${MLHUB_REALTIME_STORE:-1}
+      MLHUB_REALTIME_DAYS: ${MLHUB_REALTIME_DAYS:-30}
+      # nginx seul joint le backend (réseau interne) : on ne croit X-Forwarded-For que venant de ce réseau
+      FORWARDED_ALLOW_IPS: 172.30.57.0/24
+    volumes:
+      - ${MLHUB_VPS_DIR:-/srv/ml-hub}/storage:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/auth/status', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    # Pas de port publié. Réseau interne seulement : pas d'accès à Internet (webhooks externes compris ;
+    # pour les utiliser, ajouter « edge » à la liste, voir docs/deploiement-vps.md).
+    networks: [internal]
+
+  web:
+    <<: *hardening
+    build: ./frontend
+    image: ml-hub-web:latest
+    container_name: ml-hub-web
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Europe/Paris}
+      NGINX_TRUSTED_PROXY: 172.30.57.10/32    # Caddy (service proxy)
+      NGINX_MAX_BODY: ${NGINX_MAX_BODY:-100m}
+      NGINX_ACCESS_LOG: /var/log/mlhub/access.log
+    volumes:
+      # journal d'accès JSON lu par fail2ban sur l'hôte (deploy/vps/fail2ban)
+      - ${MLHUB_VPS_DIR:-/srv/ml-hub}/logs/nginx:/var/log/mlhub
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # aucun port publié : seul Caddy le joint
+    networks: [internal]
+
+networks:
+  edge:
+    name: ml-hub-edge
+  internal:
+    name: ml-hub-internal
+    internal: true            # pas de sortie vers Internet
+    ipam:
+      config:
+        - subnet: 172.30.57.0/24

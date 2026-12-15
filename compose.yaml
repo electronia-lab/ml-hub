@@ -1,0 +1,115 @@
+# ML Hub avec Podman (ou Docker) : podman compose up -d --build, puis http://127.0.0.1:8080
+# Réglages dans un fichier .env à côté de ce fichier : copier .env.example (voir docs/containers.md).
+# Le backend reçoit les mêmes variables que dans docker-compose.nas.yml ; seuls changent les emplacements
+# (storage/ du projet, volume pgdata) et l'écoute (127.0.0.1). Les valeurs par défaut sont celles du backend.
+name: ml-hub
+
+services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: mlhub
+      POSTGRES_DB: mlhub
+      # obligatoire : à mettre dans le fichier .env à côté de ce fichier (voir docs/containers.md)
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Mets POSTGRES_PASSWORD=... dans le fichier .env (voir docs/containers.md)}
+      TZ: ${TZ:-Europe/Paris}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlhub -d mlhub"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    # pas de port publié : seul le backend parle à la base
+
+  backend:
+    build: ./backend
+    image: localhost/ml-hub-backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MLHUB_STORAGE: /data
+      DATABASE_URL: postgresql+psycopg://mlhub:${POSTGRES_PASSWORD}@db:5432/mlhub
+      TZ: ${TZ:-Europe/Paris}
+      # 1 : connexion obligatoire, rôles appliqués (comptes créés avec manage.py, voir docs/containers.md)
+      MLHUB_AUTH: ${MLHUB_AUTH:-0}
+      # mot de passe du premier administrateur « admin » (facultatif : sinon aléatoire, écrit dans le journal)
+      MLHUB_ADMIN_PASSWORD: ${MLHUB_ADMIN_PASSWORD:-}
+      # secret de signature des jetons de connexion (facultatif : sinon tiré au hasard et gardé en base)
+      MLHUB_JWT_SECRET: ${MLHUB_JWT_SECRET:-}
+      MLHUB_JWT_HOURS: ${MLHUB_JWT_HOURS:-12}
+      # Mémoire et limites
+      MLHUB_MODEL_CACHE: ${MLHUB_MODEL_CACHE:-8}
+      MLHUB_MODEL_CACHE_MB: ${MLHUB_MODEL_CACHE_MB:-2048}
+      MLHUB_DATASET_CACHE_MB: ${MLHUB_DATASET_CACHE_MB:-512}
+      # garder <= 1024 : nginx (service web) refuse les envois de plus de 1 Go
+      MLHUB_MAX_UPLOAD_MB: ${MLHUB_MAX_UPLOAD_MB:-1024}
+      MLHUB_MAX_PREDICT_ROWS: ${MLHUB_MAX_PREDICT_ROWS:-100000}
+      MLHUB_MAX_QUEUED: ${MLHUB_MAX_QUEUED:-20}
+      MLHUB_DB_POOL: ${MLHUB_DB_POOL:-10}
+      MLHUB_SCHEDULER: ${MLHUB_SCHEDULER:-1}
+      MLHUB_DRIFT_ALERT: ${MLHUB_DRIFT_ALERT:-forte}
+      MLHUB_AUDIT_DAYS: ${MLHUB_AUDIT_DAYS:-365}
+      MLHUB_RATE_LIMIT: ${MLHUB_RATE_LIMIT:-1000}
+      MLHUB_LOGIN_RATE_LIMIT: ${MLHUB_LOGIN_RATE_LIMIT:-10}
+      # 1 : études Optuna gardées dans la base (tables propres à Optuna), visibles dans optuna-dashboard
+      MLHUB_OPTUNA_STORE: ${MLHUB_OPTUNA_STORE:-0}
+      # Partie robotique (temps réel, docs/realtime.md) : 1 pour l'activer, 0 : ML Hub seul
+      MLHUB_ROBOTICS: ${MLHUB_ROBOTICS:-0}
+      # temps réel (docs/realtime.md) : broker MQTT du réseau local (vide : pont MQTT éteint)
+      MLHUB_MQTT_HOST: ${MLHUB_MQTT_HOST:-}
+      MLHUB_MQTT_PORT: ${MLHUB_MQTT_PORT:-1883}
+      MLHUB_MQTT_USERNAME: ${MLHUB_MQTT_USERNAME:-}
+      MLHUB_MQTT_PASSWORD: ${MLHUB_MQTT_PASSWORD:-}
+      MLHUB_MQTT_TLS: ${MLHUB_MQTT_TLS:-0}
+      MLHUB_MQTT_PREFIX: ${MLHUB_MQTT_PREFIX:-mlhub}
+      MLHUB_MQTT_CLIENT_ID: ${MLHUB_MQTT_CLIENT_ID:-}
+      MLHUB_MQTT_MODELS: ${MLHUB_MQTT_MODELS:-}
+      MLHUB_REALTIME_STORE: ${MLHUB_REALTIME_STORE:-1}
+      MLHUB_REALTIME_DAYS: ${MLHUB_REALTIME_DAYS:-30}
+    volumes:
+      # modèles, datasets et jobs : le dossier storage du projet, partagé avec un lancement sans conteneur
+      - ${MLHUB_STORAGE_DIR:-./storage}:/data
+    ports:
+      # API (/api/v1/..., documentation /api/v1/docs) ; 127.0.0.1 : accessible depuis ce PC seulement
+      - "127.0.0.1:${MLHUB_API_PORT:-8000}:8000"
+    # Plafonds du NAS (docker-compose.nas.yml), à décommenter pour reproduire ses limites de mémoire et de
+    # processeur pendant un essai local :
+    # mem_limit: 4g
+    # cpus: 2
+    restart: unless-stopped
+
+  web:
+    build: ./frontend
+    image: localhost/ml-hub-web
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Europe/Paris}
+    ports:
+      - "127.0.0.1:${MLHUB_WEB_PORT:-8080}:80"
+    restart: unless-stopped
+
+  # Tableau de bord Optuna (facultatif) : podman compose --profile optuna up -d, puis http://127.0.0.1:8081
+  # Il lit les études gardées par le backend quand MLHUB_OPTUNA_STORE=1 (voir docs/containers.md).
+  optuna-dashboard:
+    image: ghcr.io/optuna/optuna-dashboard:latest
+    profiles: ["optuna"]
+    depends_on:
+      # le backend crée les tables d'Optuna à son démarrage (MLHUB_OPTUNA_STORE=1) ; le tableau de bord ne
+      # les crée pas et s'arrête sans elles (« relation "version_info" does not exist »)
+      backend:
+        condition: service_healthy
+    # l'image lit l'adresse du stockage en argument (pilote psycopg2 inclus dans l'image)
+    command: ["postgresql+psycopg2://mlhub:${POSTGRES_PASSWORD}@db:5432/mlhub"]
+    environment:
+      TZ: ${TZ:-Europe/Paris}
+    ports:
+      - "127.0.0.1:${MLHUB_OPTUNA_PORT:-8081}:8080"
+    restart: unless-stopped
+
+volumes:
+  pgdata:   # données PostgreSQL (fiches, versions, jobs) ; les modèles .joblib et CSV restent dans storage

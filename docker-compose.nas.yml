@@ -1,0 +1,130 @@
+# ML Hub sur un NAS (Ugreen UGOS Pro ou tout hôte Docker standard).
+# Déploiement : voir docs/deploiement-nas.md. En résumé, depuis le dossier du projet copié sur le NAS :
+#   cp .env.nas.example .env.nas   (puis le remplir)
+#   docker compose -f docker-compose.nas.yml --env-file .env.nas up -d --build
+# Le compose.yaml de développement (Podman, ports sur 127.0.0.1) n'est pas utilisé ici.
+name: ml-hub
+
+x-logging: &logging
+  # journaux limités : le disque système d'un NAS est petit
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+    container_name: ml-hub-db
+    environment:
+      POSTGRES_USER: mlhub
+      POSTGRES_DB: mlhub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Mets POSTGRES_PASSWORD=... dans .env.nas (voir docs/deploiement-nas.md)}
+      TZ: ${TZ:-Europe/Paris}
+    volumes:
+      # dossier partagé du NAS (et non un volume Docker anonyme) : visible, sauvegardable avec les outils du NAS
+      - ${MLHUB_NAS_DIR:-/volume1/docker/ml-hub}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlhub -d mlhub"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+    logging: *logging
+    networks: [internal]
+    # pas de port publié : seul le backend parle à la base
+
+  backend:
+    build: ./backend
+    image: ml-hub-backend:latest
+    container_name: ml-hub-backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MLHUB_STORAGE: /data
+      DATABASE_URL: postgresql+psycopg://mlhub:${POSTGRES_PASSWORD}@db:5432/mlhub
+      TZ: ${TZ:-Europe/Paris}
+      # Sur le réseau local, la connexion est obligatoire par défaut (un modèle importé peut exécuter du code).
+      MLHUB_AUTH: ${MLHUB_AUTH:-1}
+      MLHUB_ADMIN_PASSWORD: ${MLHUB_ADMIN_PASSWORD:-}
+      MLHUB_JWT_SECRET: ${MLHUB_JWT_SECRET:-}
+      MLHUB_JWT_HOURS: ${MLHUB_JWT_HOURS:-12}
+      # Mémoire : un NAS a souvent 8 à 16 Go, partagés avec ses autres services
+      MLHUB_MODEL_CACHE: ${MLHUB_MODEL_CACHE:-4}
+      MLHUB_MODEL_CACHE_MB: ${MLHUB_MODEL_CACHE_MB:-1024}
+      MLHUB_DATASET_CACHE_MB: ${MLHUB_DATASET_CACHE_MB:-256}
+      # garder <= 1024 : nginx (service web) refuse les envois de plus de 1 Go
+      MLHUB_MAX_UPLOAD_MB: ${MLHUB_MAX_UPLOAD_MB:-1024}
+      MLHUB_MAX_PREDICT_ROWS: ${MLHUB_MAX_PREDICT_ROWS:-100000}
+      MLHUB_MAX_QUEUED: ${MLHUB_MAX_QUEUED:-20}
+      MLHUB_DB_POOL: ${MLHUB_DB_POOL:-10}
+      MLHUB_SCHEDULER: ${MLHUB_SCHEDULER:-1}
+      MLHUB_DRIFT_ALERT: ${MLHUB_DRIFT_ALERT:-forte}
+      MLHUB_AUDIT_DAYS: ${MLHUB_AUDIT_DAYS:-365}
+      MLHUB_RATE_LIMIT: ${MLHUB_RATE_LIMIT:-1000}
+      MLHUB_LOGIN_RATE_LIMIT: ${MLHUB_LOGIN_RATE_LIMIT:-10}
+      MLHUB_OPTUNA_STORE: ${MLHUB_OPTUNA_STORE:-0}
+      # Partie robotique (temps réel, docs/realtime.md) : 1 pour l'activer, 0 : ML Hub seul
+      MLHUB_ROBOTICS: ${MLHUB_ROBOTICS:-0}
+      # Temps réel (docs/realtime.md) : broker MQTT du réseau local (vide : pont MQTT éteint)
+      MLHUB_MQTT_HOST: ${MLHUB_MQTT_HOST:-}
+      MLHUB_MQTT_PORT: ${MLHUB_MQTT_PORT:-1883}
+      MLHUB_MQTT_USERNAME: ${MLHUB_MQTT_USERNAME:-}
+      MLHUB_MQTT_PASSWORD: ${MLHUB_MQTT_PASSWORD:-}
+      MLHUB_MQTT_TLS: ${MLHUB_MQTT_TLS:-0}
+      MLHUB_MQTT_PREFIX: ${MLHUB_MQTT_PREFIX:-mlhub}
+      MLHUB_MQTT_CLIENT_ID: ${MLHUB_MQTT_CLIENT_ID:-}
+      MLHUB_MQTT_MODELS: ${MLHUB_MQTT_MODELS:-}
+      MLHUB_REALTIME_STORE: ${MLHUB_REALTIME_STORE:-1}
+      MLHUB_REALTIME_DAYS: ${MLHUB_REALTIME_DAYS:-30}
+    volumes:
+      # modèles (model.joblib), datasets, copies des fiches et des jobs
+      - ${MLHUB_NAS_DIR:-/volume1/docker/ml-hub}/storage:/data
+    # Healthcheck repris de backend/Dockerfile, écrit ici pour être visible dans l'interface Docker du NAS
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/auth/status', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    # Plafonds facultatifs : décommenter pour protéger les autres services du NAS d'un gros entraînement ou
+    # d'une optimisation Optuna (« Optimiser les paramètres » : 50 essais × 5 découpes par défaut, qui
+    # occupent le processeur plusieurs minutes). Environ 4g sur un NAS de 8 Go ; cpus : la moitié des cœurs.
+    # mem_limit: 4g
+    # cpus: 2
+    restart: unless-stopped
+    logging: *logging
+    networks: [internal]
+    # Pas de port publié : l'API est servie par nginx (service web) sous http://NAS:PORT/api/v1/...
+    # Pour l'atteindre en direct (déconseillé), décommenter :
+    # ports:
+    #   - "${MLHUB_API_PORT:-8000}:8000"
+
+  web:
+    build: ./frontend
+    image: ml-hub-web:latest
+    container_name: ml-hub-web
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Europe/Paris}
+    ports:
+      # Interface + API (/api/v1/...) sur le réseau local. Pour n'écouter que sur une interface :
+      # MLHUB_BIND=192.168.1.20 dans .env.nas. Les ports 80/443/9999/9443 sont pris par UGOS.
+      - "${MLHUB_BIND:-0.0.0.0}:${MLHUB_WEB_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    logging: *logging
+    networks: [internal]
+
+networks:
+  internal:
+    name: ml-hub

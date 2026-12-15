@@ -1,0 +1,11 @@
+# fail2ban : bannit 1 h une adresse qui accumule 20 refus (401, 403, 429) en 10 minutes sur ML Hub.
+# Les conteneurs publiés par Docker ne passent pas par la chaîne INPUT : le bannissement se fait dans DOCKER-USER.
+[mlhub]
+enabled  = true
+filter   = mlhub
+logpath  = /srv/ml-hub/logs/nginx/access.log
+backend  = auto
+maxretry = 20
+findtime = 10m
+bantime  = 1h
+banaction = iptables-allports[chain="DOCKER-USER"]
